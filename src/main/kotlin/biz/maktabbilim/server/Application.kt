@@ -36,6 +36,7 @@ import java.security.spec.PKCS8EncodedKeySpec
 import java.time.Duration
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
 @Serializable
@@ -491,8 +492,7 @@ fun Application.module() {
     val userRegions = ConcurrentHashMap<String, String>()
     val pendingDbHeartbeats = ConcurrentHashMap<String, Pair<Long, String>>()
 
-    @Volatile
-    var cachedDbMapCounts: Pair<Long, Map<String, Int>>? = null
+    val cachedDbMapCounts = AtomicReference<Pair<Long, Map<String, Int>>?>(null)
 
     fun flushHeartbeatsToDb() {
         val ds = DatabaseManager.dataSource ?: return
@@ -1001,7 +1001,7 @@ fun Application.module() {
                 }
             }
 
-            val cached = cachedDbMapCounts
+            val cached = cachedDbMapCounts.get()
             val baseDbCounts: Map<String, Int> = if (cached != null && (now - cached.first) < 30_000L) {
                 cached.second
             } else {
@@ -1026,7 +1026,7 @@ fun Application.module() {
                             }
                         }
                     }
-                    cachedDbMapCounts = now to fresh
+                    cachedDbMapCounts.set(now to fresh)
                     fresh
                 }
             }
