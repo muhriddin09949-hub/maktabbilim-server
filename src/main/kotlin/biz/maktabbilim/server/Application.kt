@@ -666,6 +666,21 @@ fun Application.module() {
         }
     }
 
+    suspend fun broadcastPresenceGlobal(userId: String, isOnline: Boolean, lastSeenMs: Long) {
+        if (userId.isBlank()) return
+        val envelope = buildJsonObject {
+            put("type", "presence")
+            put("userId", userId)
+            put("online", isOnline)
+            put("lastSeenMs", lastSeenMs)
+        }.toString()
+        for (channelId in rooms.keys) {
+            if (channelId.contains(userId)) {
+                broadcastToRoom(channelId, envelope)
+            }
+        }
+    }
+
     fun getUserFcmToken(userId: String): String? {
         val ds = DatabaseManager.dataSource ?: return null
         return runCatching {
@@ -700,7 +715,7 @@ fun Application.module() {
         if (u1 <= u2) u1 to u2 else u2 to u1
 
     install(ContentNegotiation) { json(json) }
-    install(CallLogging)
+    // CallLogging CPU tejash uchun o'chirildi
     install(CORS) {
         anyHost()
         allowHeader(HttpHeaders.ContentType)
@@ -852,15 +867,19 @@ fun Application.module() {
                         ps.executeUpdate()
                     }
                 }
+                pushScope.launch {
+                    broadcastPresenceGlobal(req.userId, false, now)
+                }
             }
             call.respond(HttpStatusCode.OK, mapOf("status" to "offline"))
         }
 
-        // RAM keshli heartbeat: bazaga har 60 soniyada batch bo'lib yoziladi
+        // RAM keshli heartbeat: bazaga har 60 soniyada batch bo'lib yoziladi + joyida online broadcast
         post("/api/v1/users/heartbeat") {
             val req = call.receive<UserHeartbeatRequest>()
             val now = System.currentTimeMillis()
             if (req.userId.isNotBlank()) {
+                val wasOffline = (onlineUsers[req.userId] ?: 0L) == 0L
                 onlineUsers[req.userId] = now
                 lastSeenUsers[req.userId] = now
                 val cleanRegion = req.region.trim()
@@ -868,6 +887,11 @@ fun Application.module() {
                     userRegions[req.userId] = cleanRegion
                 }
                 pendingDbHeartbeats[req.userId] = now to cleanRegion
+                if (wasOffline) {
+                    pushScope.launch {
+                        broadcastPresenceGlobal(req.userId, true, now)
+                    }
+                }
             }
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
         }
