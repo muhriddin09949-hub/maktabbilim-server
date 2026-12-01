@@ -657,6 +657,20 @@ fun Application.module() {
         }
     }
 
+    // Fon vazifasi 3: Telegram Darsliklar/Kutubxona webhookini avtomatik ulash
+    if (botToken.isNotBlank()) {
+        pushScope.launch {
+            delay(5_000L)
+            runCatching {
+                val webhookUrl = "https://maktabbilim-server.onrender.com/api/v1/telegram/webhook"
+                httpClient.get("https://api.telegram.org/bot$botToken/setWebhook") {
+                    parameter("url", webhookUrl)
+                }
+                println("Telegram webhook registered: $webhookUrl")
+            }
+        }
+    }
+
     suspend fun broadcastToRoom(channelId: String, payload: String, exclude: WebSocketSession? = null) {
         val targetSessions = rooms[channelId] ?: return
         for (session in targetSessions) {
@@ -1200,9 +1214,9 @@ fun Application.module() {
             val items = mutableListOf<EduContentItem>()
             ds.connection.use { conn ->
                 val sql = if (grade != null) {
-                    "SELECT id, category, grade, subject, title, tg_file_id, file_size_mb FROM edu_contents WHERE category = ? AND grade = ? ORDER BY id DESC LIMIT 100"
+                    "SELECT id, category, grade, subject, title, tg_file_id, file_size_mb FROM edu_contents WHERE category = ? AND grade = ? ORDER BY id DESC LIMIT 500"
                 } else {
-                    "SELECT id, category, grade, subject, title, tg_file_id, file_size_mb FROM edu_contents WHERE category = ? ORDER BY grade ASC, id DESC LIMIT 100"
+                    "SELECT id, category, grade, subject, title, tg_file_id, file_size_mb FROM edu_contents WHERE category = ? ORDER BY grade ASC, subject ASC, id DESC LIMIT 500"
                 }
                 conn.prepareStatement(sql).use { ps ->
                     ps.setString(1, category)
@@ -1269,6 +1283,82 @@ fun Application.module() {
             }
             val url = "https://api.telegram.org/file/bot$botToken/$filePath"
             call.respond(TelegramFileUrlResponse(downloadUrl = url))
+        }
+
+        // Telegram yopiq kanalga PDF/Video tashlanganda avtomatik bazaga saqlash
+        post("/api/v1/telegram/webhook") {
+            val rawBody = call.receiveText()
+            runCatching {
+                val update = json.parseToJsonElement(rawBody).jsonObject
+                val postObj = update["channel_post"]?.jsonObject
+                    ?: update["edited_channel_post"]?.jsonObject
+                if (postObj != null) {
+                    val doc = postObj["document"]?.jsonObject
+                    val vid = postObj["video"]?.jsonObject
+                    val mediaObj = doc ?: vid
+                    if (mediaObj != null) {
+                        val fileId = mediaObj["file_id"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val fileName = mediaObj["file_name"]?.jsonPrimitive?.contentOrNull ?: "Darslik.pdf"
+                        val fileSizeBytes = mediaObj["file_size"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val sizeMb = ((fileSizeBytes / (1024.0 * 1024.0)) * 100.0).toInt() / 100.0
+                        val caption = postObj["caption"]?.jsonPrimitive?.contentOrNull?.trim() ?: ""
+
+                        if (fileId.isNotBlank()) {
+                            val parts = caption.split("|").map { it.trim() }.filter { it.isNotBlank() }
+                            val defaultCat = if (vid != null) "video" else "darsliklar"
+                            var cat = defaultCat
+                            var gradeNum = 0
+                            var subjectName = "Umumiy"
+                            var bookTitle = fileName.substringBeforeLast(".")
+
+                            when {
+                                parts.size >= 4 -> {
+                                    cat = parts[0].lowercase()
+                                    gradeNum = parts[1].filter { it.isDigit() }.toIntOrNull() ?: 0
+                                    subjectName = parts[2]
+                                    bookTitle = parts[3]
+                                }
+                                parts.size == 3 -> {
+                                    cat = defaultCat
+                                    gradeNum = parts[0].filter { it.isDigit() }.toIntOrNull() ?: 0
+                                    subjectName = parts[1]
+                                    bookTitle = parts[2]
+                                }
+                                parts.size == 2 -> {
+                                    subjectName = parts[0]
+                                    bookTitle = parts[1]
+                                }
+                                parts.size == 1 -> {
+                                    bookTitle = parts[0]
+                                }
+                            }
+
+                            DatabaseManager.dataSource?.connection?.use { conn ->
+                                var exists = false
+                                conn.prepareStatement("SELECT 1 FROM edu_contents WHERE tg_file_id = ? LIMIT 1").use { cps ->
+                                    cps.setString(1, fileId)
+                                    cps.executeQuery().use { rs -> exists = rs.next() }
+                                }
+                                if (!exists) {
+                                    conn.prepareStatement(
+                                        "INSERT INTO edu_contents(category, grade, subject, title, tg_file_id, file_size_mb) VALUES (?, ?, ?, ?, ?, ?)"
+                                    ).use { ps ->
+                                        ps.setString(1, cat)
+                                        ps.setInt(2, gradeNum)
+                                        ps.setString(3, subjectName)
+                                        ps.setString(4, bookTitle)
+                                        ps.setString(5, fileId)
+                                        ps.setDouble(6, sizeMb)
+                                        ps.executeUpdate()
+                                    }
+                                    println("Telegram Webhook saved: [$cat] $gradeNum-sinf | $subjectName | $bookTitle")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            call.respond(HttpStatusCode.OK, mapOf("ok" to true))
         }
 
         get("/api/v1/presence") {
