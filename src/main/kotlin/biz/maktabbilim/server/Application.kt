@@ -24,6 +24,8 @@ import io.ktor.websocket.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -285,6 +287,12 @@ object DatabaseManager {
                 )
                 st.execute(
                     """
+                    CREATE INDEX IF NOT EXISTS idx_chat_created_at
+                    ON chat_messages(created_at);
+                    """.trimIndent()
+                )
+                st.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS channel_reads (
                         channel_id VARCHAR(128) NOT NULL,
                         user_id VARCHAR(120) NOT NULL,
@@ -480,6 +488,90 @@ fun Application.module() {
     val rooms = ConcurrentHashMap<String, MutableSet<WebSocketSession>>()
     val onlineUsers = ConcurrentHashMap<String, Long>()
     val lastSeenUsers = ConcurrentHashMap<String, Long>()
+    val userRegions = ConcurrentHashMap<String, String>()
+    val pendingDbHeartbeats = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    @Volatile
+    var cachedDbMapCounts: Pair<Long, Map<String, Int>>? = null
+
+    fun flushHeartbeatsToDb() {
+        val ds = DatabaseManager.dataSource ?: return
+        if (pendingDbHeartbeats.isEmpty()) return
+        val snapshot = HashMap<String, Pair<Long, String>>()
+        val keys = pendingDbHeartbeats.keys.toList()
+        for (k in keys) {
+            pendingDbHeartbeats.remove(k)?.let { snapshot[k] = it }
+        }
+        if (snapshot.isEmpty()) return
+
+        runCatching {
+            ds.connection.use { conn ->
+                conn.prepareStatement("UPDATE app_users SET last_seen_ms = ? WHERE user_id = ?").use { psNoRegion ->
+                    conn.prepareStatement("UPDATE app_users SET last_seen_ms = ?, region = ? WHERE user_id = ?").use { psWithRegion ->
+                        var noRegionCount = 0
+                        var withRegionCount = 0
+                        for ((uid, pair) in snapshot) {
+                            val (seenMs, reg) = pair
+                            if (reg.isNotBlank()) {
+                                psWithRegion.setLong(1, seenMs)
+                                psWithRegion.setString(2, reg)
+                                psWithRegion.setString(3, uid)
+                                psWithRegion.addBatch()
+                                withRegionCount++
+                            } else {
+                                psNoRegion.setLong(1, seenMs)
+                                psNoRegion.setString(2, uid)
+                                psNoRegion.addBatch()
+                                noRegionCount++
+                            }
+                        }
+                        if (withRegionCount > 0) psWithRegion.executeBatch()
+                        if (noRegionCount > 0) psNoRegion.executeBatch()
+                    }
+                }
+            }
+        }
+    }
+
+    fun cleanupOldMessages() {
+        val ds = DatabaseManager.dataSource ?: return
+        runCatching {
+            ds.connection.use { conn ->
+                conn.createStatement().use { st ->
+                    val deleted = st.executeUpdate(
+                        "DELETE FROM chat_messages WHERE created_at < NOW() - INTERVAL '60 days'"
+                    )
+                    if (deleted > 0) {
+                        println("60-day cleanup: deleted $deleted old messages.")
+                    }
+                }
+            }
+        }
+    }
+
+    // Fon vazifasi 1: Har 60 soniyada heartbeatlarni bazaga batch yozish va RAMni tozalash
+    pushScope.launch {
+        while (isActive) {
+            delay(60_000L)
+            flushHeartbeatsToDb()
+            val cutoff = System.currentTimeMillis() - 180_000L
+            for ((uid, seen) in onlineUsers) {
+                if (seen < cutoff) {
+                    onlineUsers.remove(uid, seen)
+                }
+            }
+        }
+    }
+
+    // Fon vazifasi 2: Har 24 soatda 60 kundan eski chat xabarlarini tozalash
+    pushScope.launch {
+        delay(15_000L)
+        cleanupOldMessages()
+        while (isActive) {
+            delay(86_400_000L)
+            cleanupOldMessages()
+        }
+    }
 
     suspend fun broadcastToRoom(channelId: String, payload: String, exclude: WebSocketSession? = null) {
         val targetSessions = rooms[channelId] ?: return
@@ -607,6 +699,9 @@ fun Application.module() {
             }
             onlineUsers[finalId] = now
             lastSeenUsers[finalId] = now
+            if (req.region.isNotBlank()) {
+                userRegions[finalId] = req.region.trim()
+            }
             call.respond(
                 UserProfileDto(
                     userId = finalId,
@@ -641,6 +736,7 @@ fun Application.module() {
             val now = System.currentTimeMillis()
             if (req.userId.isNotBlank()) {
                 onlineUsers.remove(req.userId)
+                pendingDbHeartbeats.remove(req.userId)
                 lastSeenUsers[req.userId] = now
                 DatabaseManager.dataSource?.connection?.use { conn ->
                     conn.prepareStatement("UPDATE app_users SET last_seen_ms = 0 WHERE user_id = ?").use { ps ->
@@ -652,28 +748,18 @@ fun Application.module() {
             call.respond(HttpStatusCode.OK, mapOf("status" to "offline"))
         }
 
+        // RAM keshli heartbeat: bazaga har 60 soniyada batch bo'lib yoziladi
         post("/api/v1/users/heartbeat") {
             val req = call.receive<UserHeartbeatRequest>()
             val now = System.currentTimeMillis()
             if (req.userId.isNotBlank()) {
                 onlineUsers[req.userId] = now
                 lastSeenUsers[req.userId] = now
-                DatabaseManager.dataSource?.connection?.use { conn ->
-                    if (req.region.isNotBlank()) {
-                        conn.prepareStatement("UPDATE app_users SET last_seen_ms = ?, region = ? WHERE user_id = ?").use { ps ->
-                            ps.setLong(1, now)
-                            ps.setString(2, req.region.trim())
-                            ps.setString(3, req.userId)
-                            ps.executeUpdate()
-                        }
-                    } else {
-                        conn.prepareStatement("UPDATE app_users SET last_seen_ms = ? WHERE user_id = ?").use { ps ->
-                            ps.setLong(1, now)
-                            ps.setString(2, req.userId)
-                            ps.executeUpdate()
-                        }
-                    }
+                val cleanRegion = req.region.trim()
+                if (cleanRegion.isNotBlank()) {
+                    userRegions[req.userId] = cleanRegion
                 }
+                pendingDbHeartbeats[req.userId] = now to cleanRegion
             }
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
         }
@@ -900,32 +986,57 @@ fun Application.module() {
             call.respond(FriendsOverviewResponse(friends, incoming, outgoing))
         }
 
+        // RAM-keshli jonli xarita: bazaga faqat 30s da 1 marta murojaat qiladi, RAMdagi faollarni darhol qo'shadi
         get("/api/v1/users/map-counts") {
-            val ds = DatabaseManager.dataSource
-            if (ds == null) {
-                call.respond(emptyList<RegionOnlineCountDto>())
-                return@get
-            }
-            val threshold = System.currentTimeMillis() - 120_000L
-            val list = mutableListOf<RegionOnlineCountDto>()
-            ds.connection.use { conn ->
-                conn.prepareStatement(
-                    "SELECT region, COUNT(*) AS cnt FROM app_users WHERE last_seen_ms >= ? GROUP BY region"
-                ).use { ps ->
-                    ps.setLong(1, threshold)
-                    ps.executeQuery().use { rs ->
-                        while (rs.next()) {
-                            list.add(
-                                RegionOnlineCountDto(
-                                    region = rs.getString("region"),
-                                    onlineCount = rs.getInt("cnt")
-                                )
-                            )
-                        }
+            val now = System.currentTimeMillis()
+            val threshold = now - 120_000L
+
+            val ramRegionCounts = HashMap<String, Int>()
+            for ((uid, seenMs) in onlineUsers) {
+                if (seenMs >= threshold) {
+                    val reg = userRegions[uid]
+                    if (!reg.isNullOrBlank()) {
+                        ramRegionCounts[reg] = (ramRegionCounts[reg] ?: 0) + 1
                     }
                 }
             }
-            call.respond(list)
+
+            val cached = cachedDbMapCounts
+            val baseDbCounts: Map<String, Int> = if (cached != null && (now - cached.first) < 30_000L) {
+                cached.second
+            } else {
+                val ds = DatabaseManager.dataSource
+                if (ds == null) {
+                    emptyMap()
+                } else {
+                    val fresh = HashMap<String, Int>()
+                    runCatching {
+                        ds.connection.use { conn ->
+                            conn.prepareStatement(
+                                "SELECT region, COUNT(*) AS cnt FROM app_users WHERE last_seen_ms >= ? GROUP BY region"
+                            ).use { ps ->
+                                ps.setLong(1, threshold)
+                                ps.executeQuery().use { rs ->
+                                    while (rs.next()) {
+                                        val reg = rs.getString("region")
+                                        val cnt = rs.getInt("cnt")
+                                        if (!reg.isNullOrBlank()) fresh[reg] = cnt
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cachedDbMapCounts = now to fresh
+                    fresh
+                }
+            }
+
+            val merged = HashMap<String, Int>(baseDbCounts)
+            for ((reg, cnt) in ramRegionCounts) {
+                merged[reg] = maxOf(merged[reg] ?: 0, cnt)
+            }
+            val result = merged.entries.map { RegionOnlineCountDto(region = it.key, onlineCount = it.value) }
+            call.respond(result)
         }
 
         // 1. Ta'lim kontentlari (Darsliklar, Video Darslar, Kutubxona)
@@ -1025,7 +1136,7 @@ fun Application.module() {
                     }
                 }
             }
-            val isOnline = lastPing > 0L && (now - lastPing) < 45_000L
+            val isOnline = lastPing > 0L && (now - lastPing) < 120_000L
             if (!isOnline && onlineUsers.containsKey(userId)) {
                 onlineUsers.remove(userId)
             }
