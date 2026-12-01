@@ -31,6 +31,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import java.net.URI
 import java.security.KeyFactory
+import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
 import java.time.Duration
@@ -129,7 +130,8 @@ data class UserProfileDto(
     val grade: String,
     val avatar: String,
     val online: Boolean,
-    val friendshipStatus: String = "none"
+    val friendshipStatus: String = "none",
+    val authToken: String = ""
 )
 
 @Serializable
@@ -236,6 +238,7 @@ object DatabaseManager {
                     """.trimIndent()
                 )
                 runCatching { st.execute("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS fcm_token TEXT NOT NULL DEFAULT ''") }
+                runCatching { st.execute("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS auth_token VARCHAR(96) NOT NULL DEFAULT ''") }
                 st.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_app_users_region
@@ -440,6 +443,40 @@ class FcmPushSender(
     }
 }
 
+/**
+ * Yengil va tezkor Rate Limiter (spam, bot va DDoS hujumlariga qarshi).
+ */
+class SimpleRateLimiter {
+    private val buckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    fun allow(key: String, maxRequests: Int, windowMs: Long): Boolean {
+        val now = System.currentTimeMillis()
+        val deque = buckets.computeIfAbsent(key) { ArrayDeque() }
+        synchronized(deque) {
+            while (deque.isNotEmpty() && (now - deque.first()) > windowMs) {
+                deque.removeFirst()
+            }
+            if (deque.size >= maxRequests) return false
+            deque.addLast(now)
+            return true
+        }
+    }
+
+    fun cleanup() {
+        val now = System.currentTimeMillis()
+        val keys = buckets.keys.toList()
+        for (k in keys) {
+            val deque = buckets[k] ?: continue
+            synchronized(deque) {
+                while (deque.isNotEmpty() && (now - deque.first()) > 120_000L) {
+                    deque.removeFirst()
+                }
+                if (deque.isEmpty()) buckets.remove(k)
+            }
+        }
+    }
+}
+
 fun main() {
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8080
     DatabaseManager.init(System.getenv("DATABASE_URL"))
@@ -491,6 +528,52 @@ fun Application.module() {
     val lastSeenUsers = ConcurrentHashMap<String, Long>()
     val userRegions = ConcurrentHashMap<String, String>()
     val pendingDbHeartbeats = ConcurrentHashMap<String, Pair<Long, String>>()
+    val userTokensCache = ConcurrentHashMap<String, String>()
+    val rateLimiter = SimpleRateLimiter()
+    val secureRandom = SecureRandom()
+
+    fun generateAuthToken(): String {
+        val bytes = ByteArray(32)
+        secureRandom.nextBytes(bytes)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    fun getClientIp(call: ApplicationCall): String {
+        val forwarded = call.request.headers["X-Forwarded-For"]?.split(",")?.firstOrNull()?.trim()
+        return if (!forwarded.isNullOrBlank()) forwarded else call.request.local.remoteHost
+    }
+
+    fun getStoredAuthToken(userId: String): String? {
+        if (userId.isBlank()) return null
+        userTokensCache[userId]?.let { if (it.isNotBlank()) return it }
+        val ds = DatabaseManager.dataSource ?: return null
+        val dbTok = runCatching {
+            ds.connection.use { conn ->
+                conn.prepareStatement("SELECT auth_token FROM app_users WHERE user_id = ? LIMIT 1").use { ps ->
+                    ps.setString(1, userId)
+                    ps.executeQuery().use { rs ->
+                        if (rs.next()) rs.getString("auth_token")?.takeIf { it.isNotBlank() } else null
+                    }
+                }
+            }
+        }.getOrNull()
+        if (!dbTok.isNullOrBlank()) userTokensCache[userId] = dbTok
+        return dbTok
+    }
+
+    fun isAuthorized(call: ApplicationCall, userId: String): Boolean {
+        val authHeader = call.request.headers[HttpHeaders.Authorization]?.trim() ?: ""
+        if (authHeader.isBlank()) {
+            return false
+        }
+        val bearer = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
+            authHeader.substring(7).trim()
+        } else {
+            return false
+        }
+        val expected = getStoredAuthToken(userId) ?: return false
+        return bearer.isNotBlank() && bearer == expected
+    }
 
     val cachedDbMapCounts = AtomicReference<Pair<Long, Map<String, Int>>?>(null)
 
@@ -554,6 +637,7 @@ fun Application.module() {
         while (isActive) {
             delay(60_000L)
             flushHeartbeatsToDb()
+            rateLimiter.cleanup()
             val cutoff = System.currentTimeMillis() - 180_000L
             for ((uid, seen) in onlineUsers) {
                 if (seen < cutoff) {
@@ -648,8 +732,13 @@ fun Application.module() {
             )
         }
 
-        // 0. Foydalanuvchi 9 xonali unikal ID + FCM Token + Hududiy xarita
+        // 0. Foydalanuvchi 9 xonali unikal ID + Auth Token + FCM Token + Hududiy xarita
         post("/api/v1/users/register") {
+            val ip = getClientIp(call)
+            if (!rateLimiter.allow("reg:$ip", maxRequests = 8, windowMs = 60_000L)) {
+                call.respond(HttpStatusCode.TooManyRequests, mapOf("error" to "Juda ko'p so'rov. Biroz kuting."))
+                return@post
+            }
             val req = call.receive<UserRegisterRequest>()
             val now = System.currentTimeMillis()
             var finalId = req.userId.filter { it.isDigit() }
@@ -657,6 +746,7 @@ fun Application.module() {
                 finalId = generate9DigitId()
             }
 
+            var assignedToken = ""
             DatabaseManager.dataSource?.connection?.use { conn ->
                 if (req.userId.isBlank()) {
                     var attempts = 0
@@ -670,12 +760,25 @@ fun Application.module() {
                         finalId = generate9DigitId()
                         attempts++
                     }
+                } else {
+                    conn.prepareStatement("SELECT auth_token FROM app_users WHERE user_id = ? LIMIT 1").use { ps ->
+                        ps.setString(1, finalId)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                assignedToken = rs.getString("auth_token") ?: ""
+                            }
+                        }
+                    }
+                }
+
+                if (assignedToken.isBlank()) {
+                    assignedToken = generateAuthToken()
                 }
 
                 conn.prepareStatement(
                     """
-                    INSERT INTO app_users(user_id, name, region, district, school, grade, avatar, last_seen_ms)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO app_users(user_id, name, region, district, school, grade, avatar, auth_token, last_seen_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (user_id) DO UPDATE SET
                         name = EXCLUDED.name,
                         region = EXCLUDED.region,
@@ -683,6 +786,7 @@ fun Application.module() {
                         school = EXCLUDED.school,
                         grade = EXCLUDED.grade,
                         avatar = EXCLUDED.avatar,
+                        auth_token = CASE WHEN app_users.auth_token = '' THEN EXCLUDED.auth_token ELSE app_users.auth_token END,
                         last_seen_ms = EXCLUDED.last_seen_ms
                     """.trimIndent()
                 ).use { ps ->
@@ -693,10 +797,13 @@ fun Application.module() {
                     ps.setString(5, req.school.trim())
                     ps.setString(6, req.grade.trim())
                     ps.setString(7, req.avatar.trim())
-                    ps.setLong(8, now)
+                    ps.setString(8, assignedToken)
+                    ps.setLong(9, now)
                     ps.executeUpdate()
                 }
             }
+            if (assignedToken.isBlank()) assignedToken = generateAuthToken()
+            userTokensCache[finalId] = assignedToken
             onlineUsers[finalId] = now
             lastSeenUsers[finalId] = now
             if (req.region.isNotBlank()) {
@@ -712,7 +819,8 @@ fun Application.module() {
                     grade = req.grade.trim(),
                     avatar = req.avatar.trim(),
                     online = true,
-                    friendshipStatus = "none"
+                    friendshipStatus = "none",
+                    authToken = assignedToken
                 )
             )
         }
@@ -765,6 +873,11 @@ fun Application.module() {
         }
 
         get("/api/v1/users/search") {
+            val ip = getClientIp(call)
+            if (!rateLimiter.allow("search:$ip", maxRequests = 25, windowMs = 60_000L)) {
+                call.respond(HttpStatusCode.TooManyRequests, mapOf("error" to "Qidiruv limiti oshdi, biroz kuting"))
+                return@get
+            }
             val queryId = call.request.queryParameters["id"]?.filter { it.isDigit() } ?: ""
             val viewerId = call.request.queryParameters["viewer_id"]?.filter { it.isDigit() } ?: ""
             if (queryId.length != 9) {
@@ -837,6 +950,14 @@ fun Application.module() {
         // Do'stlik taklifini yuborish + FCM Push
         post("/api/v1/friends/request") {
             val req = call.receive<FriendRequestBody>()
+            if (!isAuthorized(call, req.fromUserId.filter { it.isDigit() })) {
+                call.respond(HttpStatusCode.Unauthorized, mapOf("error" to "Ruxsat rad etildi"))
+                return@post
+            }
+            if (!rateLimiter.allow("f_req:${req.fromUserId}", maxRequests = 15, windowMs = 60_000L)) {
+                call.respond(HttpStatusCode.TooManyRequests, mapOf("error" to "Juda ko'p taklif yuborildi"))
+                return@post
+            }
             val fromId = req.fromUserId.filter { it.isDigit() }
             val toId = req.toUserId.filter { it.isDigit() }
             if (fromId.length != 9 || toId.length != 9 || fromId == toId) {
@@ -879,6 +1000,10 @@ fun Application.module() {
         // Do'stlik taklifini qabul qilish / rad etish + FCM Push
         post("/api/v1/friends/respond") {
             val req = call.receive<FriendRespondBody>()
+            if (!isAuthorized(call, req.userId.filter { it.isDigit() })) {
+                call.respond(HttpStatusCode.Unauthorized, mapOf("error" to "Ruxsat rad etildi"))
+                return@post
+            }
             val uid = req.userId.filter { it.isDigit() }
             val fid = req.friendId.filter { it.isDigit() }
             if (uid.length != 9 || fid.length != 9) {
@@ -1203,6 +1328,14 @@ fun Application.module() {
         // Xabar yuborish + WebSocket + FCM Push
         post("/api/v1/messages") {
             val req = call.receive<SendMessageRequest>()
+            if (!isAuthorized(call, req.senderId)) {
+                call.respond(HttpStatusCode.Unauthorized, mapOf("error" to "Ruxsat rad etildi"))
+                return@post
+            }
+            if (!rateLimiter.allow("msg_sec:${req.senderId}", maxRequests = 5, windowMs = 1_000L) || !rateLimiter.allow("msg_min:${req.senderId}", maxRequests = 60, windowMs = 60_000L)) {
+                call.respond(HttpStatusCode.TooManyRequests, mapOf("error" to "Xabar yuborish juda tez. Biroz kuting."))
+                return@post
+            }
             if (req.text.isBlank()) {
                 call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Bo'sh xabar"))
                 return@post
