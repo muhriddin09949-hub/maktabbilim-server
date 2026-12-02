@@ -29,7 +29,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import java.io.File
 import java.net.URI
+import java.util.concurrent.TimeUnit
 import java.security.KeyFactory
 import java.security.SecureRandom
 import java.security.Signature
@@ -173,6 +175,12 @@ data class AiAskResponse(
     val answer: String,
     val fromCache: Boolean,
     val boardStepsJson: String = ""
+)
+
+@Serializable
+data class TtsRequest(
+    val text: String,
+    val userId: String = "guest"
 )
 
 @Serializable
@@ -1830,6 +1838,60 @@ fun Application.module() {
                         fromCache = false
                     )
                 )
+            }
+        }
+
+        // 6. O'zbekcha tiniq adabiy ayol ovozi: uz-UZ-MadinaNeural (MP3)
+        post("/api/v1/ai/tts") {
+            val req = call.receive<TtsRequest>()
+            if (!rateLimiter.allow("tts:${req.userId}", maxRequests = 20, windowMs = 60_000L)) {
+                call.respond(HttpStatusCode.TooManyRequests, mapOf("error" to "Juda ko'p ovoz so'rovi"))
+                return@post
+            }
+            val clean = req.text
+                .replace(Regex("\\[CHIZMA:.*?]", RegexOption.IGNORE_CASE), "")
+                .replace("**", "")
+                .replace("1)", "Birinchi qadam.")
+                .replace("2)", "Ikkinchi qadam.")
+                .replace("3)", "Uchinchi qadam.")
+                .replace("×", " ko‘paytiruv ")
+                .replace("÷", " bo‘luv ")
+                .replace("=", " teng ")
+                .replace("+", " qo‘shuv ")
+                .replace("²", " kvadrat ")
+                .replace("√", " ildiz ostida ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(1200)
+
+            if (clean.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Matn bo'sh"))
+                return@post
+            }
+
+            val tmpFile = File.createTempFile("madina_tts_", ".mp3")
+            try {
+                val pb = ProcessBuilder(
+                    "edge-tts",
+                    "--voice", "uz-UZ-MadinaNeural",
+                    "--rate=+4%",
+                    "--pitch=+2Hz",
+                    "--text", clean,
+                    "--write-media", tmpFile.absolutePath
+                )
+                pb.redirectErrorStream(true)
+                val proc = pb.start()
+                val finished = proc.waitFor(20, TimeUnit.SECONDS)
+                if (finished && proc.exitValue() == 0 && tmpFile.exists() && tmpFile.length() > 100L) {
+                    val bytes = tmpFile.readBytes()
+                    call.respondBytes(bytes, ContentType.Audio.MPEG)
+                } else {
+                    val errLog = runCatching { proc.inputStream.bufferedReader().readText().take(200) }.getOrDefault("")
+                    if (!finished) proc.destroyForcibly()
+                    call.respond(HttpStatusCode.ServiceUnavailable, mapOf("error" to "TTS xato: $errLog"))
+                }
+            } finally {
+                runCatching { tmpFile.delete() }
             }
         }
     }
