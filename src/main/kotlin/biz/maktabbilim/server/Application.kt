@@ -164,13 +164,15 @@ data class RegionOnlineCountDto(
 data class AiAskRequest(
     val userId: String,
     val grade: Int = 10,
-    val question: String
+    val question: String = "",
+    val imageBase64: String = ""
 )
 
 @Serializable
 data class AiAskResponse(
     val answer: String,
-    val fromCache: Boolean
+    val fromCache: Boolean,
+    val boardStepsJson: String = ""
 )
 
 @Serializable
@@ -521,6 +523,7 @@ fun Application.module() {
     val botToken = System.getenv("TELEGRAM_BOT_TOKEN") ?: ""
     val adminSecret = System.getenv("ADMIN_SECRET") ?: "maktabbilim_admin_2026"
     val geminiApiKey = (System.getenv("GEMINI_API_KEY") ?: "").trim()
+    val groqApiKey = (System.getenv("GROQ_API_KEY") ?: "").trim()
     val fcmSender = FcmPushSender(System.getenv("FIREBASE_SERVICE_ACCOUNT_JSON") ?: "", httpClient, json)
 
     val rooms = ConcurrentHashMap<String, MutableSet<WebSocketSession>>()
@@ -1269,9 +1272,17 @@ fun Application.module() {
         }
 
         get("/api/v1/telegram/file-url") {
-            val fileId = call.request.queryParameters["file_id"]
-            if (fileId.isNullOrBlank() || botToken.isBlank()) {
-                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "file_id yoki TELEGRAM_BOT_TOKEN mavjud emas"))
+            val fileId = call.request.queryParameters["file_id"]?.trim()
+            if (fileId.isNullOrBlank()) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "file_id mavjud emas"))
+                return@get
+            }
+            if (fileId.startsWith("https://", ignoreCase = true) || fileId.startsWith("http://", ignoreCase = true)) {
+                call.respond(TelegramFileUrlResponse(downloadUrl = fileId))
+                return@get
+            }
+            if (botToken.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "TELEGRAM_BOT_TOKEN mavjud emas"))
                 return@get
             }
             val tgResp: JsonObject = httpClient.get("https://api.telegram.org/bot$botToken/getFile?file_id=$fileId").body()
@@ -1296,7 +1307,59 @@ fun Application.module() {
                     val doc = postObj["document"]?.jsonObject
                     val vid = postObj["video"]?.jsonObject
                     val mediaObj = doc ?: vid
-                    if (mediaObj != null) {
+                    val postText = postObj["text"]?.jsonPrimitive?.contentOrNull?.trim() ?: ""
+                    if (mediaObj == null && postText.contains("https://", ignoreCase = true)) {
+                        val parts = postText.split("|").map { it.trim() }.filter { it.isNotBlank() }
+                        val urlPart = parts.lastOrNull { it.startsWith("https://", ignoreCase = true) }
+                        if (!urlPart.isNullOrBlank()) {
+                            var cat = if (urlPart.endsWith(".mp4", true) || urlPart.endsWith(".mkv", true)) "video" else "darsliklar"
+                            var gradeNum = 0
+                            var subjectName = "Umumiy"
+                            var bookTitle = urlPart.substringAfterLast("/").substringBeforeLast(".")
+                            val nonUrl = parts.filter { it != urlPart }
+                            when {
+                                nonUrl.size >= 4 -> {
+                                    cat = nonUrl[0].lowercase()
+                                    gradeNum = nonUrl[1].filter { it.isDigit() }.toIntOrNull() ?: 0
+                                    subjectName = nonUrl[2]
+                                    bookTitle = nonUrl[3]
+                                }
+                                nonUrl.size == 3 -> {
+                                    gradeNum = nonUrl[0].filter { it.isDigit() }.toIntOrNull() ?: 0
+                                    subjectName = nonUrl[1]
+                                    bookTitle = nonUrl[2]
+                                }
+                                nonUrl.size == 2 -> {
+                                    subjectName = nonUrl[0]
+                                    bookTitle = nonUrl[1]
+                                }
+                                nonUrl.size == 1 -> {
+                                    bookTitle = nonUrl[0]
+                                }
+                            }
+                            DatabaseManager.dataSource?.connection?.use { conn ->
+                                var exists = false
+                                conn.prepareStatement("SELECT 1 FROM edu_contents WHERE tg_file_id = ? LIMIT 1").use { cps ->
+                                    cps.setString(1, urlPart)
+                                    cps.executeQuery().use { rs -> exists = rs.next() }
+                                }
+                                if (!exists) {
+                                    conn.prepareStatement(
+                                        "INSERT INTO edu_contents(category, grade, subject, title, tg_file_id, file_size_mb) VALUES (?, ?, ?, ?, ?, ?)"
+                                    ).use { ps ->
+                                        ps.setString(1, cat)
+                                        ps.setInt(2, gradeNum)
+                                        ps.setString(3, subjectName)
+                                        ps.setString(4, bookTitle)
+                                        ps.setString(5, urlPart)
+                                        ps.setDouble(6, 0.0)
+                                        ps.executeUpdate()
+                                    }
+                                    println("Telegram Webhook saved URL: [$cat] $gradeNum-sinf | $subjectName | $bookTitle")
+                                }
+                            }
+                        }
+                    } else if (mediaObj != null) {
                         val fileId = mediaObj["file_id"]?.jsonPrimitive?.contentOrNull ?: ""
                         val fileName = mediaObj["file_name"]?.jsonPrimitive?.contentOrNull ?: "Darslik.pdf"
                         val fileSizeBytes = mediaObj["file_size"]?.jsonPrimitive?.longOrNull ?: 0L
@@ -1589,83 +1652,173 @@ fun Application.module() {
             }
         }
 
-        // 5. AI Repetitor
+        // 5. AI Repetitor (Groq Qwen 3.8 27B: Matn + Rasm + Jonli Doska qadamlari)
         post("/api/v1/ai/ask") {
             val req = call.receive<AiAskRequest>()
-            val norm = req.question.trim().lowercase()
-            if (norm.isBlank()) {
-                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Savol bo'sh"))
+            if (!rateLimiter.allow("ai:${req.userId}", maxRequests = 12, windowMs = 60_000L)) {
+                call.respond(AiAskResponse("Juda ko'p so'rov yuborildi. Biroz kutib qayta urinib ko'ring.", false))
                 return@post
             }
 
-            DatabaseManager.dataSource?.connection?.use { conn ->
-                conn.prepareStatement("SELECT answer FROM ai_faq_cache WHERE question_norm = ? LIMIT 1").use { ps ->
-                    ps.setString(1, norm)
-                    ps.executeQuery().use { rs ->
-                        if (rs.next()) {
-                            val cached = rs.getString("answer")
-                            if (!cached.startsWith("Kechirasiz, javob olishda xatolik")) {
-                                call.respond(AiAskResponse(answer = cached, fromCache = true))
-                                return@post
+            val cleanQuestion = req.question.trim()
+            val hasImage = req.imageBase64.isNotBlank()
+            val norm = cleanQuestion.lowercase()
+            if (norm.isBlank() && !hasImage) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Savol yoki rasm yuboring"))
+                return@post
+            }
+
+            // Faqat matnli savollar uchun Supabase FAQ keshini tekshirish (0 xarajat)
+            if (!hasImage && norm.isNotBlank()) {
+                DatabaseManager.dataSource?.connection?.use { conn ->
+                    conn.prepareStatement("SELECT answer FROM ai_faq_cache WHERE question_norm = ? LIMIT 1").use { ps ->
+                        ps.setString(1, norm)
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                val cached = rs.getString("answer")
+                                if (!cached.startsWith("Kechirasiz") && !cached.startsWith("AI ")) {
+                                    call.respond(AiAskResponse(answer = cached, fromCache = true))
+                                    return@post
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (geminiApiKey.isBlank()) {
+            if (groqApiKey.isBlank() && geminiApiKey.isBlank()) {
                 call.respond(
                     AiAskResponse(
-                        answer = "AI Repetitor hozircha sozlanmoqda (serverda GEMINI_API_KEY kiritilmagan).",
+                        answer = "AI Repetitor sozlanmoqda (serverda GROQ_API_KEY kiritilmagan).",
                         fromCache = false
                     )
                 )
                 return@post
             }
 
-            val prompt = """
-                Sen O'zbekiston maktablarining ${req.grade}-sinf o'quvchilari uchun mehribon AI Repetitorsan (MaktabBilim.biz Milliy Intellekti).
-                O'zbek tilida, sodda, bosqichma-bosqich va tushunarli tushuntir. Murakkab LaTeX belgilarsiz oddiy formulalar bilan yoz.
-                Foydalanuvchi so'rovi: ${req.question}
+            val systemPrompt = """
+                Sen O'zbekiston maktablarining ${req.grade}-sinf o'quvchilari uchun mehribon, kuchli ustoz AI Repetitorsan (MaktabBilim.biz).
+                Faqat sof o'zbek tilida, sodda, tushunarli va bosqichma-bosqich tushuntir.
+                Javobingni o'qituvchi doskaga yozayotgandek aniq qadamlarga bo'l:
+                1) Berilgan shart / formula
+                2) Yechish bosqichlari (qisqa va aniq)
+                3) Yakuniy javob
+                Agar chizma/geometriya bo'lsa, oxirida qisqa [CHIZMA: ...] izohini ham qo'shishing mumkin (masalan: [CHIZMA: uchburchak a=3 b=4 c=5] yoki [CHIZMA: aylana r=5] yoki [CHIZMA: kvadrat a=6]).
+                Murakkab LaTeX belgilarisiz oddiy tushunarli matematik belgilar (×, ÷, ², √) bilan yoz.
             """.trimIndent()
+
+            val userPromptText = if (cleanQuestion.isNotBlank()) cleanQuestion else "Rasmdagi misol yoki topshiriqni o'qib, doskada qadam-baqadam yechib tushuntirib ber."
 
             var finalAnswer: String? = null
             var lastError = ""
 
-            for (modelName in listOf("gemini-3.8-flash", "gemini-3.7-flash")) {
-                try {
-                    val interBody = buildJsonObject {
-                        put("model", modelName)
-                        put("input", prompt)
-                    }
-                    val httpResp = httpClient.post("https://generativelanguage.googleapis.com/v1beta/interactions?key=$geminiApiKey") {
-                        contentType(ContentType.Application.Json)
-                        setBody(interBody.toString())
-                    }
-                    val rawText = httpResp.bodyAsText()
-                    if (httpResp.status.isSuccess()) {
-                        val parsed = extractTextFromGeminiJson(json.parseToJsonElement(rawText).jsonObject)
-                        if (!parsed.isNullOrBlank()) {
-                            finalAnswer = parsed
-                            break
+            // 1-asosiy: Groq Qwen 3.8 27B (Matn + Vision)
+            if (groqApiKey.isNotBlank()) {
+                val modelsToTry = if (hasImage) listOf("qwen/qwen3.8-27b") else listOf("qwen/qwen3.8-27b", "openai/gpt-oss-120b")
+                for (modelName in modelsToTry) {
+                    try {
+                        val groqBody = buildJsonObject {
+                            put("model", modelName)
+                            put("temperature", 0.5)
+                            put("max_tokens", 1400)
+                            if (modelName.contains("qwen")) {
+                                put("reasoning_format", "hidden")
+                            }
+                            putJsonArray("messages") {
+                                addJsonObject {
+                                    put("role", "system")
+                                    put("content", systemPrompt)
+                                }
+                                addJsonObject {
+                                    put("role", "user")
+                                    if (hasImage) {
+                                        putJsonArray("content") {
+                                            addJsonObject {
+                                                put("type", "text")
+                                                put("text", userPromptText)
+                                            }
+                                            addJsonObject {
+                                                put("type", "image_url")
+                                                putJsonObject("image_url") {
+                                                    val dataUrl = if (req.imageBase64.startsWith("data:")) {
+                                                        req.imageBase64
+                                                    } else {
+                                                        "data:image/jpeg;base64,${req.imageBase64}"
+                                                    }
+                                                    put("url", dataUrl)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        put("content", userPromptText)
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        lastError += "[interactions/$modelName ${httpResp.status.value}] "
+
+                        val resp = httpClient.post("https://api.groq.com/openai/v1/chat/completions") {
+                            header(HttpHeaders.Authorization, "Bearer $groqApiKey")
+                            contentType(ContentType.Application.Json)
+                            setBody(groqBody.toString())
+                        }
+                        val rawText = resp.bodyAsText()
+                        if (resp.status.isSuccess()) {
+                            val parsed = json.parseToJsonElement(rawText).jsonObject["choices"]
+                                ?.jsonArray?.firstOrNull()
+                                ?.jsonObject?.get("message")?.jsonObject?.get("content")
+                                ?.jsonPrimitive?.contentOrNull?.trim()
+                            if (!parsed.isNullOrBlank()) {
+                                finalAnswer = parsed
+                                break
+                            }
+                        } else {
+                            lastError += "[groq/$modelName ${resp.status.value}] "
+                        }
+                    } catch (e: Exception) {
+                        lastError += "[groq/$modelName: ${e.message}] "
                     }
-                } catch (e: Exception) {
-                    lastError += "[interactions/$modelName: ${e.message}] "
+                }
+            }
+
+            // 2-zaxira: Gemini (agar Groq band bo'lsa)
+            if (finalAnswer == null && geminiApiKey.isNotBlank() && !hasImage) {
+                for (modelName in listOf("gemini-3.6-flash", "gemini-3.5-flash-lite")) {
+                    try {
+                        val interBody = buildJsonObject {
+                            put("model", modelName)
+                            put("input", "$systemPrompt\n\nSavol: $userPromptText")
+                        }
+                        val httpResp = httpClient.post("https://generativelanguage.googleapis.com/v1beta/interactions?key=$geminiApiKey") {
+                            contentType(ContentType.Application.Json)
+                            setBody(interBody.toString())
+                        }
+                        val rawText = httpResp.bodyAsText()
+                        if (httpResp.status.isSuccess()) {
+                            val parsed = extractTextFromGeminiJson(json.parseToJsonElement(rawText).jsonObject)
+                            if (!parsed.isNullOrBlank()) {
+                                finalAnswer = parsed
+                                break
+                            }
+                        } else {
+                            lastError += "[gemini/$modelName ${httpResp.status.value}] "
+                        }
+                    } catch (e: Exception) {
+                        lastError += "[gemini/$modelName: ${e.message}] "
+                    }
                 }
             }
 
             val resolvedAnswer = finalAnswer
             if (resolvedAnswer != null) {
-                DatabaseManager.dataSource?.connection?.use { conn ->
-                    conn.prepareStatement(
-                        "INSERT INTO ai_faq_cache(question_norm, answer) VALUES (?, ?) ON CONFLICT (question_norm) DO UPDATE SET answer = EXCLUDED.answer"
-                    ).use { ps ->
-                        ps.setString(1, norm)
-                        ps.setString(2, resolvedAnswer)
-                        ps.executeUpdate()
+                if (!hasImage && norm.isNotBlank()) {
+                    DatabaseManager.dataSource?.connection?.use { conn ->
+                        conn.prepareStatement(
+                            "INSERT INTO ai_faq_cache(question_norm, answer) VALUES (?, ?) ON CONFLICT (question_norm) DO UPDATE SET answer = EXCLUDED.answer"
+                        ).use { ps ->
+                            ps.setString(1, norm)
+                            ps.setString(2, resolvedAnswer)
+                            ps.executeUpdate()
+                        }
                     }
                 }
                 call.respond(AiAskResponse(answer = resolvedAnswer, fromCache = false))
@@ -1673,7 +1826,7 @@ fun Application.module() {
                 println("AI ERROR: $lastError")
                 call.respond(
                     AiAskResponse(
-                        answer = "AI javobida xatolik: $lastError",
+                        answer = "AI javobida vaqtinchalik xatolik: $lastError",
                         fromCache = false
                     )
                 )
